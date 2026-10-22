@@ -168,13 +168,21 @@ def open_clr(path, res):
 
 
 def load_data(root, beds, ctcf, gtf, sizes, mcool, cache_dir, res=10_000, comp_res=100_000,
-              force=False):
+              force=False, chromosomes=None):
     # load all datasets -> build standard coordinate grid -> map features to grid
     paths = {name: Path(path) for name, path in
              {'ctcf': ctcf, 'gtf': gtf, 'sizes': sizes, 'mcool': mcool}.items()}
     cache_dir = Path(cache_dir)
     members = pl.concat([read_bed(path).with_columns(pl.lit(name).alias('bed_set'))
                          for name, path in beds.items()])
+    if chromosomes is not None:
+        keep = pl.col('chrom').is_in(chromosomes)
+        excluded = members.filter(~keep).group_by('bed_set').len().sort('bed_set')
+        print(f'BED intervals excluded by chromosome filter:\n{excluded}')
+        members = members.filter(keep)
+        empty_sets = set(beds) - set(members['bed_set'])
+        if empty_sets:
+            raise ValueError(f'No BED intervals remain after chromosome filtering: {sorted(empty_sets)}')
     regions = members.select('region_id', 'chrom', 'start', 'end').unique().sort(['chrom', 'start', 'end'])
     sizes_table = pl.read_csv(sizes, separator='\t', has_header=False, new_columns=['chrom', 'size'])
     refs = cache_dir / 'reference'

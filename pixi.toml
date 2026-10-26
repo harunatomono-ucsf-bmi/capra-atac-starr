@@ -22,6 +22,8 @@ watermark = ">=2.6.0,<3"
 jupyterlab = ">=4.6.4,<5"
 ipykernel = ">=7.4.0,<8"
 polars = ">=1.44.2,<2"
+plotnine = ">=0.15.8,<0.16"
 
 [pypi-dependencies]
 igv-notebook = ">=0.6.2, <0.7"
+met-brewer = ">=1.0.2, <2"

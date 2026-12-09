@@ -1,9 +1,119 @@
-"""plots of the density-vs-distance profile around anchors (density.density_profile)."""
+"""plots of the density-vs-distance profile around anchors (density.density_profile) and of the per-anchor log2ratio."""
 import plotnine as pn
 import polars as pl
 
-from ..groups import parse_group, pretty_category
-from ..style import LINETYPES, group_color
+from ..groups import group_label, parse_group, pretty_category
+from ..style import ENHANCER_COLOR, LINETYPES, SILENCER_COLOR, group_color
+
+NEUTRAL_COLOR = '#aaaaaa'
+SIGN_COLORS = {'enhancer-like': ENHANCER_COLOR, 'neutral': NEUTRAL_COLOR, 'silencer-like': SILENCER_COLOR}
+
+
+def _signed(table, col):
+    """the finite values of `col`, renamed `value`, with a `sign` column: enhancer-like (> 0), silencer-like (< 0) or neutral (0)."""
+    return (table.filter(pl.col(col).is_finite()).rename({col: 'value'})  # plotnine can't map a name like log2ratio:a/b
+            .with_columns(pl.when(pl.col('value') > 0).then(pl.lit('enhancer-like'))
+                          .when(pl.col('value') < 0).then(pl.lit('silencer-like')).otherwise(pl.lit('neutral'))
+                          .cast(pl.Enum(list(SIGN_COLORS))).alias('sign')))
+
+
+def plot_enrichment_distribution(table, groups, layout='overlay', binwidth=0.1, show_zero=False, title=None):
+    """
+    distribution over anchors of the log2 enrichment of each group in `groups` (the `log2enr:<group>` columns of
+    density_table, e.g. ['HH_active_all', 'HH_silent_all']), active red and silent blue (the colors of the ratio plots;
+    the project palette gives active and silent of a set the same color). layout='overlay' draws the histograms on top
+    of each other in one panel, layout='facet' one row per group (own y axis). the dotted line at 0 is the genome-wide
+    rate and each group's median is a dashed line. anchors with a non-finite value in a column are left out of that
+    group; anchors with exactly 0 (nothing mappable around the TSS, so nothing to measure) form a spike that hides the
+    rest, so they are not drawn unless show_zero=True (their number is in the subtitle; medians are of the drawn values).
+    """
+    if layout not in ('overlay', 'facet'):
+        raise ValueError("layout must be 'overlay' or 'facet'")
+    label = {g: f'{group_label(g)} {parse_group(g)[1]}' for g in groups}
+    color = {label[g]: ENHANCER_COLOR if parse_group(g)[1] == 'active' else SILENCER_COLOR for g in groups}
+    data = (pl.concat([table.select(pl.lit(label[g]).alias('group'), pl.col(f'log2enr:{g}').alias('value'))
+                       .filter(pl.col('value').is_finite()) for g in groups])
+            .with_columns(pl.col('group').cast(pl.Enum(list(color)))))
+    zeros = {g: n for g, n in data.filter(pl.col('value') == 0).group_by('group').len().iter_rows()}
+    if not show_zero:
+        data = data.filter(pl.col('value') != 0)
+    medians = data.group_by('group').agg(pl.col('value').median().alias('median')).sort('group')
+    plot = (pn.ggplot(data.to_pandas(), pn.aes(x='value', fill='group'))
+            + pn.geom_histogram(binwidth=binwidth, boundary=0, position='identity', alpha=0.55 if layout == 'overlay' else 0.9,
+                                color='white', size=0.1)
+            + pn.geom_vline(xintercept=0, color='#333333', size=0.4, linetype='dotted')
+            + pn.geom_vline(medians.to_pandas(), pn.aes(xintercept='median', color='group'), size=0.6, linetype='dashed',
+                            show_legend=False)
+            + pn.scale_fill_manual(values=color, name='')
+            + pn.scale_color_manual(values=color)
+            + pn.scale_y_continuous(expand=(0, 0, 0.05, 0))
+            + pn.labs(x='log2 enrichment around the TSS (0 = genome-wide rate)', y='anchors (TSSs)',
+                      title=title or 'enrichment per TSS, median: ' + ', '.join(f'{g} {m:.2f}' for g, m in medians.iter_rows()),
+                      subtitle=', '.join(f'{g}: {zeros.get(g, 0)} exactly 0' for g in color)
+                               + ('' if show_zero else ' (not drawn)'))
+            + pn.theme_classic())
+    if layout == 'facet':
+        return (plot + pn.facet_grid('group ~ .', scales='free_y') + pn.guides(fill=False)
+                + pn.theme(figure_size=(8, 2.2 * len(groups) + 0.8), strip_background=pn.element_blank(),
+                           strip_text=pn.element_text(size=9, weight='bold')))
+    return plot + pn.theme(figure_size=(8, 3.5))
+
+
+def plot_ratio_distribution(table, col, binwidth=0.1, show_neutral=False, title=None, xaxis_title=None):
+    """
+    histogram of the per-anchor log2ratio `col` (density_table: log2(active / silent), > 0 enhancer-like red, < 0
+    silencer-like blue; anchors with a non-finite value are left out). the scores are discrete (counts of 10 bp bins), so
+    many anchors have exactly 0 (nothing to tell the groups apart): that single spike would dwarf the two sides, so it is
+    not drawn (show_neutral=False) and its count goes in the subtitle; show_neutral=True draws it in grey. the dashed line
+    is the median of all anchors.
+    """
+    data = _signed(table, col)
+    median, n_neutral = float(data['value'].median()), data.filter(pl.col('sign') == 'neutral').height
+    colors = {k: v for k, v in SIGN_COLORS.items() if show_neutral or k != 'neutral'}
+    drawn = data.filter(pl.col('sign').cast(pl.String).is_in(list(colors))).with_columns(pl.col('sign').cast(pl.String).cast(pl.Enum(list(colors))))
+    counts = {s: data.filter(pl.col('sign') == s).height for s in ('enhancer-like', 'silencer-like')}
+    return (pn.ggplot(drawn.to_pandas(), pn.aes(x='value', fill='sign'))
+            + pn.geom_histogram(binwidth=binwidth, boundary=0, color='white', size=0.1)
+            + pn.geom_vline(xintercept=0, color='#333333', size=0.4)
+            + pn.geom_vline(xintercept=median, color='#333333', size=0.5, linetype='dashed')
+            + pn.scale_fill_manual(values=colors, name='')
+            + pn.scale_y_continuous(expand=(0, 0, 0.05, 0))
+            + pn.labs(x=xaxis_title or col, y='anchors (TSSs)', title=title or f'{col}: n = {data.height}, median = {median:.2f}',
+                      subtitle=f"{counts['enhancer-like']} enhancer-like, {counts['silencer-like']} silencer-like, "
+                               f"{n_neutral} exactly 0" + ('' if show_neutral else ' (not drawn)'))
+            + pn.theme_classic() + pn.theme(figure_size=(8, 3.5)))
+
+
+def plot_ratio_genome(table, col, chrom_sizes, chroms=None, window=2_000_000, title=None):
+    """
+    the per-anchor log2ratio `col` along the genome, one panel per chromosome whose width is proportional to the chromosome
+    size (`chrom_sizes`, {chrom: bp}; the panels span the whole chromosome, not just the anchors). each point is an anchor
+    at its position `pos` (red enhancer-like, blue silencer-like, grey 0), the black line is the median in `window` bp
+    windows and the dotted line is 0. `chroms` selects and orders the chromosomes (default: those of `chrom_sizes`).
+    """
+    chroms = [c for c in (chroms or chrom_sizes) if c in set(table['chrom'])]
+    data = _signed(table.filter(pl.col('chrom').is_in(chroms)), col).with_columns(
+        pl.col('chrom').cast(pl.Enum(chroms)), (pl.col('pos') / 1e6).alias('mb'))
+    trend = (data.with_columns(((pl.col('pos') // window) * window + window / 2).alias('mid'))
+             .group_by('chrom', 'mid').agg(pl.col('value').median().alias('median'), pl.len().alias('n'))
+             .filter(pl.col('n') >= 3).with_columns((pl.col('mid') / 1e6).alias('mb')).sort('chrom', 'mb'))
+    span = pl.DataFrame({'chrom': [c for c in chroms for _ in (0, 1)],
+                         'mb': [v for c in chroms for v in (0.0, chrom_sizes[c] / 1e6)]}).with_columns(
+        pl.col('chrom').cast(pl.Enum(chroms)))
+    return (pn.ggplot(data.to_pandas(), pn.aes(x='mb', y='value'))
+            + pn.geom_blank(span.to_pandas(), pn.aes(x='mb'), inherit_aes=False)
+            + pn.geom_hline(yintercept=0, color='#333333', size=0.3, linetype='dotted')
+            + pn.geom_point(pn.aes(color='sign'), size=0.8, alpha=0.4, stroke=0)
+            + pn.geom_line(trend.to_pandas(), pn.aes(x='mb', y='median'), color='black', size=0.5)
+            + pn.facet_grid('. ~ chrom', scales='free_x', space='free_x')
+            + pn.scale_color_manual(values=SIGN_COLORS, name='')
+            + pn.scale_x_continuous(expand=(0, 0), breaks=[])
+            + pn.guides(color=pn.guide_legend(override_aes={'size': 3, 'alpha': 1}))
+            + pn.labs(x='chromosome (panel width proportional to its size)', y=col,
+                      title=title or f'{col} along the genome (line: median per {window // 1_000_000} Mb)')
+            + pn.theme_classic()
+            + pn.theme(figure_size=(14, 3.5), panel_spacing_x=0.02, strip_background=pn.element_blank(),
+                       strip_text=pn.element_text(size=7, angle=90), axis_line_x=pn.element_blank()))
 
 
 def plot_density_profile(profile, colors=None, title=None, line_size=0.8, ci=True, show_legend=True):
